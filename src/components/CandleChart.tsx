@@ -1,0 +1,253 @@
+import { useEffect, useMemo, useRef, useState } from 'react';
+import { createChart, type IChartApi, type ISeriesApi, type UTCTimestamp } from 'lightweight-charts';
+import { useQuery } from '@tanstack/react-query';
+import {
+  fetchCandles, useStream, candleStreamPath, parseStreamCandle, INTERVALS,
+  type Candle, type CandleType, type Interval,
+} from '../api/extended';
+import { watchBook, type BookState } from '../api/book';
+import type { Liquidations } from '../api/explorer';
+import { baseOptions } from './TimeChart';
+import { BAND_PX, draw, liqLevels, LIQ_LONG, LIQ_SHORT, type Bands } from './chartOverlay';
+import { LiqMin, loadLiqMin, saveLiqMin } from './LiqMin';
+import { C, alpha } from '../lib/theme';
+import { px, compact, pctText } from '../lib/format';
+
+const TYPES: [CandleType, string][] = [['trades', 'Last'], ['mark-prices', 'Mark'], ['index-prices', 'Index']];
+
+interface Indicators { vol: boolean; depth: boolean; liq: boolean }
+const IND_KEY = 'xx:indicators';
+function loadIndicators(): Indicators {
+  try { return { vol: true, depth: true, liq: true, ...JSON.parse(localStorage.getItem(IND_KEY) || '{}') }; } catch { return { vol: true, depth: true, liq: true }; }
+}
+
+export function CandleChart({ market, height = 460, priceLines = [], liq }: {
+  market: string;
+  height?: number;
+  priceLines?: { price: number; title: string; color: string }[];
+  liq?: Liquidations | null;
+}) {
+  const [interval, setIv] = useState<Interval>(() => (localStorage.getItem('xx:interval') as Interval) || 'PT15M');
+  const [type, setType] = useState<CandleType>('trades');
+  const [ind, setInd] = useState<Indicators>(loadIndicators);
+  const [liqMin, setLiqMin] = useState(loadLiqMin);
+  const box = useRef<HTMLDivElement>(null);
+  const overlay = useRef<HTMLCanvasElement>(null);
+  const chart = useRef<IChartApi | null>(null);
+  const candles = useRef<ISeriesApi<'Candlestick'> | null>(null);
+  const volume = useRef<ISeriesApi<'Histogram'> | null>(null);
+  const lastBar = useRef<Candle | null>(null);
+  const bands = useRef<Bands | null>(null);
+  const hoverY = useRef<number | null>(null);
+  const readout = useRef<HTMLSpanElement>(null);
+  const dirty = useRef(true);
+  const cfg = useRef({ ind, liqMin });
+  cfg.current = { ind, liqMin };
+  const [legend, setLegend] = useState<Candle | null>(null);
+  const [bookLive, setBookLive] = useState(false);
+  const levels = useMemo(() => liqLevels(liq), [liq]);
+
+  const q = useQuery({
+    queryKey: ['candles', market, type, interval],
+    queryFn: () => fetchCandles(market, type, interval),
+    staleTime: 30_000,
+  });
+
+  useEffect(() => {
+    try { localStorage.setItem('xx:interval', interval); } catch {}
+  }, [interval]);
+  useEffect(() => {
+    try { localStorage.setItem(IND_KEY, JSON.stringify(ind)); } catch {}
+  }, [ind]);
+  useEffect(() => { saveLiqMin(liqMin); dirty.current = true; }, [liqMin]);
+
+  useEffect(() => {
+    if (!box.current) return;
+    const c = createChart(box.current, {
+      ...baseOptions(px),
+      rightPriceScale: { borderColor: C.border, scaleMargins: { top: 0.08, bottom: 0.24 } },
+    });
+    candles.current = c.addCandlestickSeries({
+      upColor: C.up, downColor: C.down, borderUpColor: C.up, borderDownColor: C.down,
+      wickUpColor: C.up, wickDownColor: C.down,
+      priceFormat: { type: 'custom', formatter: px, minMove: 1e-9 },
+    });
+    volume.current = c.addHistogramSeries({ priceScaleId: 'vol', priceFormat: { type: 'volume' }, lastValueVisible: false, priceLineVisible: false });
+    c.priceScale('vol').applyOptions({ scaleMargins: { top: 0.8, bottom: 0 } });
+    c.subscribeCrosshairMove(p => {
+      const d = p.time && candles.current ? (p.seriesData.get(candles.current) as any) : null;
+      const v = p.time && volume.current ? (p.seriesData.get(volume.current) as any) : null;
+      setLegend(d ? { time: p.time as number, open: d.open, high: d.high, low: d.low, close: d.close, volume: v?.value ?? 0 } : null);
+      hoverY.current = p.point ? p.point.y : null;
+      dirty.current = true;
+    });
+    chart.current = c;
+    return () => { c.remove(); chart.current = null; candles.current = null; volume.current = null; };
+  }, []);
+
+  useEffect(() => {
+    volume.current?.applyOptions({ visible: ind.vol });
+    candles.current?.priceScale().applyOptions({ scaleMargins: { top: 0.08, bottom: ind.vol ? 0.24 : 0.06 } });
+    chart.current?.timeScale().applyOptions({ rightOffset: ind.liq ? 22 : 6 });
+  }, [ind.vol, ind.liq]);
+
+  useEffect(() => {
+    const data = q.data;
+    if (!data || !candles.current || !volume.current) return;
+    candles.current.setData(data.map(c => ({ time: c.time as UTCTimestamp, open: c.open, high: c.high, low: c.low, close: c.close })));
+    volume.current.setData(data.map(c => ({
+      time: c.time as UTCTimestamp, value: c.volume, color: alpha(c.close >= c.open ? C.up : C.down, 0.45),
+    })));
+    lastBar.current = data[data.length - 1] || null;
+    const ts = chart.current?.timeScale();
+    const pad = ind.liq ? 22 : 6;
+    if (data.length > 160) ts?.setVisibleLogicalRange({ from: data.length - 160, to: data.length + pad });
+    else ts?.fitContent();
+  }, [q.data]);
+
+  useEffect(() => {
+    const s = candles.current;
+    if (!s) return;
+    const made = priceLines.filter(l => isFinite(l.price) && l.price > 0).map(l => s.createPriceLine({
+      price: l.price, color: l.color, lineWidth: 1, lineStyle: 2, axisLabelVisible: true, title: l.title,
+    }));
+    return () => { made.forEach(l => s.removePriceLine(l)); };
+  }, [JSON.stringify(priceLines), q.data]);
+
+  function paintReadout() {
+    const el = readout.current, b = bands.current, y = hoverY.current;
+    if (!el) return;
+    const { ind, liqMin } = cfg.current;
+    const parts: string[] = [];
+    if (!b || y == null || y < 0 || y >= b.frame.h) {
+      if (b && ind.depth && (b.bidTotal || b.askTotal)) parts.push(`depth in view: bids $${compact(b.bidTotal)} · asks $${compact(b.askTotal)}`);
+      if (b && ind.liq && (b.liqLongTotal || b.liqShortTotal)) {
+        parts.push(`liquidations in view: longs $${compact(b.liqLongTotal)} · shorts $${compact(b.liqShortTotal)}`
+          + (b.liqHidden ? ` · ${b.liqHidden} bar${b.liqHidden > 1 ? 's' : ''} under $${compact(liqMin)} hidden` : ''));
+      }
+      el.textContent = parts.join('   ');
+      return;
+    }
+    if (ind.depth) {
+      const i = Math.floor(y / BAND_PX);
+      const v = b.bid[i] || b.ask[i];
+      parts.push(`book at cursor: ${v ? '$' + compact(v) + (b.bid[i] ? ' bid' : ' ask') : '–'}`);
+    }
+    if (ind.liq) {
+      const l = b.liqBars.find(l => y >= l.y0 && y < l.y1);
+      parts.push(`liquidations at cursor: ${l ? `$${compact(l.usd)} ${l.side}s between ${px(l.lo)} and ${px(l.hi)}` : '–'}`);
+    }
+    el.textContent = parts.join('   ');
+  }
+
+  useEffect(() => {
+    const cv = overlay.current;
+    if (!cv) return;
+    let book: BookState | null = null;
+    dirty.current = true;
+    let lastKey = '';
+    let raf = 0;
+    let lastLive = false;
+    const un = ind.depth
+      ? watchBook(market, b => {
+          book = b;
+          dirty.current = true;
+          if (b.live !== lastLive) { lastLive = b.live; setBookLive(b.live); }
+        })
+      : () => {};
+    const loop = () => {
+      raf = requestAnimationFrame(loop);
+      const c = chart.current, s = candles.current, el = box.current;
+      if (!c || !s || !el) return;
+      const w = c.timeScale().width();
+      const h = el.clientHeight - c.timeScale().height();
+      const top = s.coordinateToPrice(0), bottom = s.coordinateToPrice(h);
+      if (top == null || bottom == null || w <= 0 || h <= 0) return;
+      const key = `${w}|${h}|${top}|${bottom}`;
+      if (!dirty.current && key === lastKey) return;
+      dirty.current = false;
+      lastKey = key;
+      const dpr = window.devicePixelRatio || 1;
+      if (cv.width !== Math.round(w * dpr) || cv.height !== Math.round(h * dpr)) {
+        cv.width = Math.round(w * dpr);
+        cv.height = Math.round(h * dpr);
+        cv.style.width = w + 'px';
+        cv.style.height = h + 'px';
+      }
+      const ctx = cv.getContext('2d');
+      if (!ctx) return;
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      bands.current = draw(ctx, { w, h, priceTop: top as number, priceBottom: bottom as number }, {
+        book: ind.depth ? book : null,
+        depth: ind.depth,
+        liq: ind.liq ? levels : null,
+        liqMin: cfg.current.liqMin,
+        hoverY: hoverY.current,
+      });
+      paintReadout();
+    };
+    loop();
+    return () => { cancelAnimationFrame(raf); un(); setBookLive(false); };
+  }, [market, ind.depth, ind.liq, levels]);
+
+  const live = useStream(candleStreamPath(market, type, interval), msg => {
+    const c = parseStreamCandle(msg);
+    if (!c || !candles.current || !volume.current || !q.data) return;
+    if (lastBar.current && c.time < lastBar.current.time) return;
+    lastBar.current = c;
+    candles.current.update({ time: c.time as UTCTimestamp, open: c.open, high: c.high, low: c.low, close: c.close });
+    volume.current.update({ time: c.time as UTCTimestamp, value: c.volume, color: alpha(c.close >= c.open ? C.up : C.down, 0.45) });
+  });
+
+  const toggle = (k: keyof Indicators) => setInd(s => ({ ...s, [k]: !s[k] }));
+  const shown = legend || lastBar.current;
+  const chg = shown ? shown.close / shown.open - 1 : NaN;
+  return (
+    <div className="candle">
+      <div className="candle-bar">
+        <div className="seg">
+          {INTERVALS.map(([k, label]) => (
+            <button key={k} aria-pressed={k === interval} onClick={() => setIv(k)}>{label}</button>
+          ))}
+        </div>
+        <div className="seg">
+          {TYPES.map(([k, label]) => (
+            <button key={k} aria-pressed={k === type} onClick={() => setType(k)}>{label}</button>
+          ))}
+        </div>
+        <div className="seg indicators" aria-label="Indicators">
+          <button aria-pressed={ind.vol} onClick={() => toggle('vol')} title="Traded volume per candle">
+            <i style={{ background: `linear-gradient(90deg, ${C.up} 50%, ${C.down} 50%)` }} />Volume
+          </button>
+          <button aria-pressed={ind.depth} onClick={() => toggle('depth')} title="Live order book depth along the price axis (left)">
+            <i style={{ background: `linear-gradient(180deg, ${C.down} 50%, ${C.up} 50%)` }} />Depth
+          </button>
+          <button aria-pressed={ind.liq} onClick={() => toggle('liq')} title="Proven liquidation levels within ±5% of the oracle price (right)">
+            <i style={{ background: `linear-gradient(180deg, ${LIQ_SHORT} 50%, ${LIQ_LONG} 50%)` }} />Liquidations
+          </button>
+        </div>
+        {ind.liq && <LiqMin value={liqMin} onChange={setLiqMin} />}
+        <span className="stream-flags">
+          {ind.depth && <span className={'live-dot' + (bookLive ? ' on' : '')} title="Order book WebSocket">book</span>}
+          <span className={'live-dot' + (live ? ' on' : '')} title="Candle WebSocket">{live ? 'live' : '…'}</span>
+        </span>
+      </div>
+      <div className="candle-legend mono">
+        {shown && <>
+          <span>O <b>{px(shown.open)}</b></span>
+          <span>H <b>{px(shown.high)}</b></span>
+          <span>L <b>{px(shown.low)}</b></span>
+          <span>C <b className={chg >= 0 ? 'up' : 'down'}>{px(shown.close)}</b></span>
+          <span className={chg >= 0 ? 'up' : 'down'}>{pctText(chg)}</span>
+          {type === 'trades' && ind.vol && <span>Vol <b>{compact(shown.volume)}</b></span>}
+        </>}
+        {q.isError && <span className="down">Candles unavailable: {(q.error as Error).message}</span>}
+      </div>
+      <div className="candle-wrap">
+        <div ref={box} style={{ height }} className="candle-canvas" />
+        <canvas ref={overlay} className="candle-overlay" aria-hidden />
+      </div>
+      <div className="candle-readout mono"><span ref={readout} /></div>
+    </div>
+  );
+}
