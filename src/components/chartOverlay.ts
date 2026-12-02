@@ -3,7 +3,8 @@ import { C, alpha } from '../lib/theme';
 import { compact } from '../lib/format';
 
 export const BAND_PX = 3;
-const LIQ_PX = 4;
+const LIQ_PX = 3;
+const LIQ_LABELS = 5;
 
 export interface LiqLevel { lo: number; hi: number; usd: number; side: 'long' | 'short' }
 export interface LiqBar extends LiqLevel { y0: number; y1: number }
@@ -27,6 +28,12 @@ export function liqLevels(d: { price: number; step: number; down_usd: number[]; 
   return out;
 }
 
+/** Price window the explorer API covers (it only returns ±steps·step around the oracle price). */
+export function liqWindow(d: { price: number; step: number; down_usd: number[]; up_usd: number[] } | null | undefined) {
+  if (!d || !(d.price > 0)) return null;
+  return { lo: d.price * (1 - d.down_usd.length * d.step), hi: d.price * (1 + d.up_usd.length * d.step) };
+}
+
 export interface Frame {
   w: number;
   h: number;
@@ -45,7 +52,7 @@ export interface Bands {
 
 export function draw(
   ctx: CanvasRenderingContext2D, f: Frame,
-  opts: { book: BookState | null; depth: boolean; liq: LiqLevel[] | null; liqMin: number; hoverY: number | null },
+  opts: { book: BookState | null; depth: boolean; liq: LiqLevel[] | null; liqWindow?: { lo: number; hi: number } | null; liqMin: number; hoverY: number | null },
 ): Bands {
   const { w, h, priceTop, priceBottom } = f;
   const n = Math.max(1, Math.ceil(h / BAND_PX));
@@ -114,8 +121,27 @@ export function draw(
     }
   }
 
+  if (opts.liqWindow) drawLiqWindow(ctx, f, yOf, opts.liqWindow);
   if (opts.liq && opts.liq.length) drawLiq(ctx, f, yOf, opts.liq, opts.liqMin, opts.hoverY, bands);
   return bands;
+}
+
+// Dashed edges of the liquidation data window, so empty space beyond it reads as "no data", not "no liquidations".
+function drawLiqWindow(ctx: CanvasRenderingContext2D, { w, h }: Frame, yOf: (p: number) => number, win: { lo: number; hi: number }) {
+  ctx.save();
+  ctx.setLineDash([2, 4]);
+  ctx.strokeStyle = alpha(C.text, 0.22);
+  ctx.lineWidth = 1;
+  ctx.font = "10px 'JetBrains Mono', ui-monospace, monospace";
+  ctx.textAlign = 'right';
+  ctx.fillStyle = alpha(C.text, 0.4);
+  for (const [p, label, dy] of [[win.hi, 'liq data limit', -7], [win.lo, 'liq data limit', 7]] as const) {
+    const y = Math.round(yOf(p)) + 0.5;
+    if (y < 0 || y > h) continue;
+    ctx.beginPath(); ctx.moveTo(0, y); ctx.lineTo(w, y); ctx.stroke();
+    ctx.fillText(label, w * 0.5, y + dy);
+  }
+  ctx.restore();
 }
 
 function drawLiq(
@@ -181,10 +207,10 @@ function drawLiq(
   ctx.textAlign = 'left';
   const placed: number[] = [];
   for (const side of ['long', 'short'] as const) {
-    const top = shown.filter(b => b.side === side).sort((a, b) => b.usd - a.usd).slice(0, 3);
+    const top = shown.filter(b => b.side === side).sort((a, b) => b.usd - a.usd).slice(0, LIQ_LABELS);
     top.forEach((b, k) => {
       const y = Math.max(8, Math.min(h - 8, (b.y0 + b.y1) / 2));
-      if (placed.some(p => Math.abs(p - y) < 15)) return;
+      if (placed.some(p => Math.abs(p - y) < 13)) return;
       placed.push(y);
       const text = (k === 0 ? (side === 'long' ? 'longs ' : 'shorts ') : '') + '$' + compact(b.usd);
       const tw = ctx.measureText(text).width;

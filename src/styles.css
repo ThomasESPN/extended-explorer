@@ -360,6 +360,7 @@ svg .range-label { fill: var(--muted); font: 11px var(--sans); }
 
 .liqmap { position: relative; }
 .liqmap svg { display: block; }
+.liqmap-bar { display: flex; justify-content: flex-end; margin-bottom: 6px; }
 .tooltip {
   position: absolute; pointer-events: none; background: var(--panel-2); border: 1px solid var(--border-2); border-radius: var(--radius-sm);
   padding: 7px 10px; font-size: 12px; width: 238px; box-shadow: 0 10px 30px rgba(0, 0, 0, 0.4);
@@ -485,6 +486,8 @@ ul.board li { grid-template-columns: 104px minmax(0, 1fr) auto; }
 .candle-overlay { position: absolute; left: 0; top: 0; pointer-events: none; z-index: 3; }
 .candle-readout { min-height: 22px; padding: 4px 2px 2px; font-size: 11px; color: var(--muted); white-space: pre; overflow: hidden; text-overflow: ellipsis; }
 .seg.indicators button { display: inline-flex; align-items: center; gap: 6px; }
+.candle-axis-drag { position: absolute; right: 0; top: 0; z-index: 4; cursor: ns-resize; touch-action: none; }
+.candle-bar button, .liqmap-bar button { touch-action: manipulation; }
 .seg.yscale button { min-width: 30px; font-variant-numeric: tabular-nums; }
 .seg.yscale button:disabled { opacity: 0.35; cursor: default; }
 .seg.indicators i { width: 8px; height: 8px; border-radius: 2px; opacity: 0.4; }
@@ -544,6 +547,8 @@ i.live-dot { margin-left: 4px; }
   .candle { padding: 8px 6px 4px; }
   .seg.yscale { width: 100%; }
   .seg.yscale button { flex: 1; min-height: 34px; font-size: 13px; }
+  .liqmap-bar .seg { width: 100%; }
+  .liqmap-bar .seg button { flex: 1; min-height: 32px; }
 }
 
 .flash { border-radius: 3px; padding: 0 3px; margin: 0 -3px; }

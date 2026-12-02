@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState, type PointerEvent as RPointerEvent } from 'react';
 import {
   createChart, PriceScaleMode,
   type AutoscaleInfo, type IChartApi, type ISeriesApi, type UTCTimestamp,
@@ -11,7 +11,7 @@ import {
 import { watchBook, type BookState } from '../api/book';
 import type { Liquidations } from '../api/explorer';
 import { baseOptions } from './TimeChart';
-import { BAND_PX, draw, liqLevels, LIQ_LONG, LIQ_SHORT, type Bands } from './chartOverlay';
+import { BAND_PX, draw, liqLevels, liqWindow, LIQ_LONG, LIQ_SHORT, type Bands } from './chartOverlay';
 import { LiqMin, loadLiqMin, saveLiqMin } from './LiqMin';
 import { C, alpha } from '../lib/theme';
 import { px, compact, pctText } from '../lib/format';
@@ -32,18 +32,22 @@ const Y_ZOOM_STEP = 1.25;
 const Y_SHIFT_STEP = 0.15;
 const clampZoom = (z: number) => Math.min(20, Math.max(0.05, z));
 
-function yProvider(zoom: number, shift: number, log: boolean) {
+// Zoom is anchored on the latest price so it stays put on screen while zooming.
+function yProvider(zoom: number, shift: number, log: boolean, anchorRef: { current: Candle | null }) {
   return (original: () => AutoscaleInfo | null): AutoscaleInfo | null => {
     const r = original();
     if (!r || !r.priceRange || (zoom === 1 && shift === 0)) return r;
     let { minValue: lo, maxValue: hi } = r.priceRange;
     const useLog = log && lo > 0 && hi > 0;
-    if (useLog) { lo = Math.log(lo); hi = Math.log(hi); }
+    const f = (v: number) => (useLog ? Math.log(v) : v);
+    lo = f(lo); hi = f(hi);
     let span = hi - lo;
     if (!(span > 0)) span = Math.abs(hi) * 0.01 || 1;
-    const mid = (lo + hi) / 2 + shift * span * zoom;
-    const half = (span * zoom) / 2;
-    let a = mid - half, b = mid + half;
+    const last = anchorRef.current?.close;
+    let anchor = last != null && isFinite(f(last)) ? f(last) : (lo + hi) / 2;
+    anchor = Math.min(hi, Math.max(lo, anchor));
+    const off = shift * span * zoom;
+    let a = anchor + (lo - anchor) * zoom + off, b = anchor + (hi - anchor) * zoom + off;
     if (useLog) { a = Math.exp(a); b = Math.exp(b); }
     return { ...r, priceRange: { minValue: a, maxValue: b } };
   };
@@ -60,6 +64,8 @@ export function CandleChart({ market, height = 460, priceLines = [], liq }: {
   const [ind, setInd] = useState<Indicators>(loadIndicators);
   const [liqMin, setLiqMin] = useState(loadLiqMin);
   const [yZoom, setYZoom] = useState(1);
+  const axisStrip = useRef<HTMLDivElement>(null);
+  const axisDrag = useRef<{ id: number; y: number; zoom: number } | null>(null);
   const [yShift, setYShift] = useState(0);
   const [yLog, setYLog] = useState(() => { try { return localStorage.getItem(LOG_KEY) === '1'; } catch { return false; } });
   const box = useRef<HTMLDivElement>(null);
@@ -77,6 +83,7 @@ export function CandleChart({ market, height = 460, priceLines = [], liq }: {
   const [legend, setLegend] = useState<Candle | null>(null);
   const [bookLive, setBookLive] = useState(false);
   const levels = useMemo(() => liqLevels(liq), [liq]);
+  const liqWin = useMemo(() => liqWindow(liq), [liq]);
 
   const q = useQuery({
     queryKey: ['candles', market, type, interval],
@@ -129,12 +136,27 @@ export function CandleChart({ market, height = 460, priceLines = [], liq }: {
   useEffect(() => {
     const s = candles.current;
     if (!s) return;
-    s.applyOptions({ autoscaleInfoProvider: yProvider(yZoom, yShift, yLog) });
+    s.applyOptions({ autoscaleInfoProvider: yProvider(yZoom, yShift, yLog, lastBar) });
     s.priceScale().applyOptions({ autoScale: true, mode: yLog ? PriceScaleMode.Logarithmic : PriceScaleMode.Normal });
     dirty.current = true;
   }, [yZoom, yShift, yLog]);
 
   const zoomY = (dir: 1 | -1) => setYZoom(z => clampZoom(dir > 0 ? z / Y_ZOOM_STEP : z * Y_ZOOM_STEP));
+  // Touch/mouse drag on the price axis: drag down to zoom out, up to zoom in (like TradingView).
+  // Handled here rather than by lightweight-charts so it works the same on phones.
+  const onAxisDown = (e: RPointerEvent<HTMLDivElement>) => {
+    axisDrag.current = { id: e.pointerId, y: e.clientY, zoom: yZoom };
+    e.currentTarget.setPointerCapture(e.pointerId);
+    e.preventDefault();
+  };
+  const onAxisMove = (e: RPointerEvent<HTMLDivElement>) => {
+    const d = axisDrag.current;
+    if (!d || d.id !== e.pointerId) return;
+    setYZoom(clampZoom(d.zoom * Math.exp((e.clientY - d.y) * 0.006)));
+  };
+  const onAxisUp = (e: RPointerEvent<HTMLDivElement>) => {
+    if (axisDrag.current?.id === e.pointerId) axisDrag.current = null;
+  };
   const panY = (dir: 1 | -1) => setYShift(v => Math.round((v + dir * Y_SHIFT_STEP) * 100) / 100);
   const resetY = () => {
     setYZoom(1); setYShift(0);
@@ -212,6 +234,12 @@ export function CandleChart({ market, height = 460, priceLines = [], liq }: {
       if (!c || !s || !el) return;
       const w = c.timeScale().width();
       const h = el.clientHeight - c.timeScale().height();
+      const strip = axisStrip.current;
+      if (strip) {
+        const aw = c.priceScale('right').width() + 'px', ah = Math.max(0, h) + 'px';
+        if (strip.style.width !== aw) strip.style.width = aw;
+        if (strip.style.height !== ah) strip.style.height = ah;
+      }
       const top = s.coordinateToPrice(0), bottom = s.coordinateToPrice(h);
       if (top == null || bottom == null || w <= 0 || h <= 0) return;
       const key = `${w}|${h}|${top}|${bottom}`;
@@ -232,6 +260,7 @@ export function CandleChart({ market, height = 460, priceLines = [], liq }: {
         book: ind.depth ? book : null,
         depth: ind.depth,
         liq: ind.liq ? levels : null,
+        liqWindow: ind.liq ? liqWin : null,
         liqMin: cfg.current.liqMin,
         hoverY: hoverY.current,
       });
@@ -239,7 +268,7 @@ export function CandleChart({ market, height = 460, priceLines = [], liq }: {
     };
     loop();
     return () => { cancelAnimationFrame(raf); un(); setBookLive(false); };
-  }, [market, ind.depth, ind.liq, levels]);
+  }, [market, ind.depth, ind.liq, levels, liqWin]);
 
   const live = useStream(candleStreamPath(market, type, interval), msg => {
     const c = parseStreamCandle(msg);
@@ -305,6 +334,11 @@ export function CandleChart({ market, height = 460, priceLines = [], liq }: {
       <div className="candle-wrap">
         <div ref={box} style={{ height }} className="candle-canvas" />
         <canvas ref={overlay} className="candle-overlay" aria-hidden />
+        <div
+          ref={axisStrip} className="candle-axis-drag" title="Drag up/down to zoom the price axis, double-click to reset"
+          onPointerDown={onAxisDown} onPointerMove={onAxisMove} onPointerUp={onAxisUp} onPointerCancel={onAxisUp}
+          onDoubleClick={resetY}
+        />
       </div>
       <div className="candle-readout mono"><span ref={readout} /></div>
     </div>
