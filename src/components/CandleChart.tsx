@@ -1,5 +1,8 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { createChart, type IChartApi, type ISeriesApi, type UTCTimestamp } from 'lightweight-charts';
+import {
+  createChart, PriceScaleMode,
+  type AutoscaleInfo, type IChartApi, type ISeriesApi, type UTCTimestamp,
+} from 'lightweight-charts';
 import { useQuery } from '@tanstack/react-query';
 import {
   fetchCandles, useStream, candleStreamPath, parseStreamCandle, INTERVALS,
@@ -21,6 +24,31 @@ function loadIndicators(): Indicators {
   try { return { vol: true, depth: true, liq: true, ...JSON.parse(localStorage.getItem(IND_KEY) || '{}') }; } catch { return { vol: true, depth: true, liq: true }; }
 }
 
+// Y-axis: zoom multiplies the auto-fitted price span (>1 = zoomed out), shift moves the
+// window by a fraction of that span (+ = up). Both are applied through the series'
+// autoscaleInfoProvider so the axis keeps following new candles.
+const LOG_KEY = 'xx:ylog';
+const Y_ZOOM_STEP = 1.25;
+const Y_SHIFT_STEP = 0.15;
+const clampZoom = (z: number) => Math.min(20, Math.max(0.05, z));
+
+function yProvider(zoom: number, shift: number, log: boolean) {
+  return (original: () => AutoscaleInfo | null): AutoscaleInfo | null => {
+    const r = original();
+    if (!r || !r.priceRange || (zoom === 1 && shift === 0)) return r;
+    let { minValue: lo, maxValue: hi } = r.priceRange;
+    const useLog = log && lo > 0 && hi > 0;
+    if (useLog) { lo = Math.log(lo); hi = Math.log(hi); }
+    let span = hi - lo;
+    if (!(span > 0)) span = Math.abs(hi) * 0.01 || 1;
+    const mid = (lo + hi) / 2 + shift * span * zoom;
+    const half = (span * zoom) / 2;
+    let a = mid - half, b = mid + half;
+    if (useLog) { a = Math.exp(a); b = Math.exp(b); }
+    return { ...r, priceRange: { minValue: a, maxValue: b } };
+  };
+}
+
 export function CandleChart({ market, height = 460, priceLines = [], liq }: {
   market: string;
   height?: number;
@@ -31,6 +59,9 @@ export function CandleChart({ market, height = 460, priceLines = [], liq }: {
   const [type, setType] = useState<CandleType>('trades');
   const [ind, setInd] = useState<Indicators>(loadIndicators);
   const [liqMin, setLiqMin] = useState(loadLiqMin);
+  const [yZoom, setYZoom] = useState(1);
+  const [yShift, setYShift] = useState(0);
+  const [yLog, setYLog] = useState(() => { try { return localStorage.getItem(LOG_KEY) === '1'; } catch { return false; } });
   const box = useRef<HTMLDivElement>(null);
   const overlay = useRef<HTMLCanvasElement>(null);
   const chart = useRef<IChartApi | null>(null);
@@ -60,6 +91,10 @@ export function CandleChart({ market, height = 460, priceLines = [], liq }: {
     try { localStorage.setItem(IND_KEY, JSON.stringify(ind)); } catch {}
   }, [ind]);
   useEffect(() => { saveLiqMin(liqMin); dirty.current = true; }, [liqMin]);
+  useEffect(() => {
+    try { localStorage.setItem(LOG_KEY, yLog ? '1' : '0'); } catch {}
+  }, [yLog]);
+  useEffect(() => { setYZoom(1); setYShift(0); }, [market]);
 
   useEffect(() => {
     if (!box.current) return;
@@ -90,6 +125,22 @@ export function CandleChart({ market, height = 460, priceLines = [], liq }: {
     candles.current?.priceScale().applyOptions({ scaleMargins: { top: 0.08, bottom: ind.vol ? 0.24 : 0.06 } });
     chart.current?.timeScale().applyOptions({ rightOffset: ind.liq ? 22 : 6 });
   }, [ind.vol, ind.liq]);
+
+  useEffect(() => {
+    const s = candles.current;
+    if (!s) return;
+    s.applyOptions({ autoscaleInfoProvider: yProvider(yZoom, yShift, yLog) });
+    s.priceScale().applyOptions({ autoScale: true, mode: yLog ? PriceScaleMode.Logarithmic : PriceScaleMode.Normal });
+    dirty.current = true;
+  }, [yZoom, yShift, yLog]);
+
+  const zoomY = (dir: 1 | -1) => setYZoom(z => clampZoom(dir > 0 ? z / Y_ZOOM_STEP : z * Y_ZOOM_STEP));
+  const panY = (dir: 1 | -1) => setYShift(v => Math.round((v + dir * Y_SHIFT_STEP) * 100) / 100);
+  const resetY = () => {
+    setYZoom(1); setYShift(0);
+    // Also undo a manual drag on the price axis, which turns autoScale off.
+    candles.current?.priceScale().applyOptions({ autoScale: true });
+  };
 
   useEffect(() => {
     const data = q.data;
@@ -225,6 +276,14 @@ export function CandleChart({ market, height = 460, priceLines = [], liq }: {
           <button aria-pressed={ind.liq} onClick={() => toggle('liq')} title="Proven liquidation levels within ±5% of the oracle price (right)">
             <i style={{ background: `linear-gradient(180deg, ${LIQ_SHORT} 50%, ${LIQ_LONG} 50%)` }} />Liquidations
           </button>
+        </div>
+        <div className="seg yscale" role="group" aria-label="Price axis scale">
+          <button onClick={() => zoomY(-1)} disabled={yZoom >= 20} title="Zoom out the price axis" aria-label="Zoom out price axis">Y−</button>
+          <button onClick={() => zoomY(1)} disabled={yZoom <= 0.05} title="Zoom in the price axis" aria-label="Zoom in price axis">Y+</button>
+          <button onClick={() => panY(1)} title="Move the price window up" aria-label="Pan price axis up">▲</button>
+          <button onClick={() => panY(-1)} title="Move the price window down" aria-label="Pan price axis down">▼</button>
+          <button aria-pressed={yLog} onClick={() => setYLog(v => !v)} title="Logarithmic price axis">Log</button>
+          <button onClick={resetY} title="Fit the price axis to visible candles (also undoes dragging the axis)">Auto</button>
         </div>
         {ind.liq && <LiqMin value={liqMin} onChange={setLiqMin} />}
         <span className="stream-flags">

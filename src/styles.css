@@ -485,6 +485,8 @@ ul.board li { grid-template-columns: 104px minmax(0, 1fr) auto; }
 .candle-overlay { position: absolute; left: 0; top: 0; pointer-events: none; z-index: 3; }
 .candle-readout { min-height: 22px; padding: 4px 2px 2px; font-size: 11px; color: var(--muted); white-space: pre; overflow: hidden; text-overflow: ellipsis; }
 .seg.indicators button { display: inline-flex; align-items: center; gap: 6px; }
+.seg.yscale button { min-width: 30px; font-variant-numeric: tabular-nums; }
+.seg.yscale button:disabled { opacity: 0.35; cursor: default; }
 .seg.indicators i { width: 8px; height: 8px; border-radius: 2px; opacity: 0.4; }
 .seg.indicators button[aria-pressed='true'] i { opacity: 1; }
 .liq-min { display: inline-flex; align-items: center; gap: 2px; background: var(--bg-2); border: 1px solid var(--border); border-radius: var(--radius-sm); padding: 2px 2px 2px 9px; font-size: 12px; color: var(--muted); }
@@ -539,6 +541,9 @@ i.live-dot { margin-left: 4px; }
   .kv > div { grid-template-columns: 1fr; gap: 2px; }
   .stat-value { font-size: 15px; }
   .hl-big { font-size: 20px; }
+  .candle { padding: 8px 6px 4px; }
+  .seg.yscale { width: 100%; }
+  .seg.yscale button { flex: 1; min-height: 34px; font-size: 13px; }
 }
 
 .flash { border-radius: 3px; padding: 0 3px; margin: 0 -3px; }
