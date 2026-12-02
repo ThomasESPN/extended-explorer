@@ -110,6 +110,11 @@ export function LiqMap({ d, assetName, range }: {
           </>;
         })()}
         <line x1={x(0)} x2={x(0)} y1={T} y2={H - B} className="baseline" />
+        {vMax === 0 && (
+          <text x={(L + W - R) / 2} y={(T + H - B) / 2} textAnchor="middle" className="range-label">
+            Nothing becomes liquidatable within ±{+(vs * 100).toFixed(2)}%. Widen the range to see more.
+          </text>
+        )}
         {([[C.long, 0, vSteps], [C.short, vSteps, 2 * vSteps]] as const).map(([color, from, to]) => {
           const s = seg(from, to);
           const l = line(s);
